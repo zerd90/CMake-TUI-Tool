@@ -68,6 +68,24 @@ pub fn terminate_child_tree(child: &mut Child) {
     let _ = child.kill();
 }
 
+fn decode_command_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_string();
+    }
+
+    #[cfg(windows)]
+    {
+        // MSVC writes diagnostics in the Windows ANSI code page. Chinese
+        // Windows installations normally use GBK rather than UTF-8.
+        return encoding_rs::GBK.decode(bytes).0.into_owned();
+    }
+
+    #[cfg(not(windows))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 fn read_stream_lines<R: std::io::Read>(reader: R, on_line: Arc<dyn Fn(String) + Send + Sync>) {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::new();
@@ -76,7 +94,7 @@ fn read_stream_lines<R: std::io::Read>(reader: R, on_line: Arc<dyn Fn(String) + 
         match reader.read_until(b'\n', &mut buf) {
             Ok(0) => break,
             Ok(_) => {
-                let line = String::from_utf8_lossy(&buf)
+                let line = decode_command_output(&buf)
                     .trim_end_matches(['\r', '\n'])
                     .to_string();
                 on_line(line);

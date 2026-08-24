@@ -31,6 +31,8 @@ pub struct ToolchainConfig {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AppConfig {
     pub parallel_jobs: usize,
+    #[serde(default)]
+    pub generator: String,
     #[serde(default = "default_workspace_history_limit")]
     pub workspace_history_limit: usize,
     #[serde(default)]
@@ -51,6 +53,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             parallel_jobs: host_core_count(),
+            generator: String::new(),
             workspace_history_limit: default_workspace_history_limit(),
             workspace_builds: HashMap::new(),
         }
@@ -870,6 +873,7 @@ pub fn configure_compiler_args(tc: &Toolchain) -> Vec<String> {
         .clone()
         .unwrap_or_else(|| match compiler_stem(&tc.path).as_deref() {
             Some("gcc") => "g++".to_string(),
+            Some("cl") => tc.path.clone(),
             _ => "clang++".to_string(),
         });
     args.push(format!("-DCMAKE_CXX_COMPILER={}", cxx));

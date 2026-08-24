@@ -23,7 +23,7 @@ output live.
 - **Workspace-aware persistence**: Stores per-workspace build type and target
   history with LRU-like pruning.
 - **Live output + copy**: Streams command output in real time and supports copy.
-- **Settings**: Configure parallel jobs and trigger toolchain rescan.
+- **Settings**: Configure parallel jobs, an optional CMake generator override, and trigger toolchain rescan.
 
 ## Usage
 
@@ -68,6 +68,7 @@ Config files are stored under the platform config directory in `cmake-tui-tool/`
 `config.json` currently includes:
 
 - `parallel_jobs`
+- `generator` (optional override passed to CMake as `-G`; leave empty to use the toolchain default)
 - `workspace_history_limit`
 - `workspace_builds` (per-workspace `build_type`/`target` and timestamp)
 

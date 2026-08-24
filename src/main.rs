@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::process::exit;
 use std::sync::Arc;
@@ -25,6 +25,8 @@ use cmake_tui_tool::{
     load_config, parse_cmake_cache, save_app_config, save_config, scan_toolchains,
 };
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt as _;
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 #[cfg(windows)]
@@ -755,6 +757,17 @@ fn selected_toolchain(siv: &mut Cursive) -> Option<Toolchain> {
     out
 }
 
+fn configured_toolchain(siv: &mut Cursive, mut toolchain: Toolchain) -> Toolchain {
+    let generator = siv
+        .user_data::<UiState>()
+        .map(|state| state.app_config.generator.trim().to_string())
+        .unwrap_or_default();
+    if !generator.is_empty() {
+        toolchain.generator = Some(generator);
+    }
+    toolchain
+}
+
 fn set_status(siv: &mut Cursive, msg: impl Into<String>) {
     siv.call_on_name("status", |v: &mut TextView| v.set_content(msg));
 }
@@ -934,7 +947,7 @@ const VS_ENV_VARS: &[&str] = &[
     "_LINK_",
 ];
 
-fn clean_cmake_env(cmd: &mut std::process::Command) {
+fn clean_cmake_env(cmd: &mut std::process::Command, extra_env: &[(String, String)]) {
     // Rebuild the child environment from the current process env with
     // case-insensitive de-duplication. Environment blocks produced by
     // MSYS2/Git-Bash-style launchers can carry both "LANG" and "Lang",
@@ -951,12 +964,195 @@ fn clean_cmake_env(cmd: &mut std::process::Command) {
         if VS_ENV_VARS.contains(&key.as_str()) {
             continue;
         }
+        if extra_env
+            .iter()
+            .any(|(extra_key, _)| extra_key.eq_ignore_ascii_case(&key))
+        {
+            continue;
+        }
         filtered.push((key, val.to_string_lossy().to_string()));
     }
     cmd.env_clear();
     for (key, val) in filtered {
         cmd.env(key, val);
     }
+    cmd.envs(extra_env.iter().cloned());
+}
+
+fn is_msvc_toolchain(toolchain: &Toolchain) -> bool {
+    let compiler_path = toolchain.path.replace('/', "\\").to_ascii_lowercase();
+    let compiler = Path::new(&toolchain.path)
+        .file_stem()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    toolchain.id == "msvc"
+        || matches!(compiler.as_str(), "cl" | "clang-cl")
+        || compiler_path.contains("\\vc\\tools\\llvm\\")
+        || (compiler == "clang"
+            && toolchain
+                .generator
+                .as_deref()
+                .is_some_and(|generator| generator.starts_with("Visual Studio")))
+}
+
+struct MsvcEnvironment {
+    vars: Vec<(String, String)>,
+    command: Option<String>,
+    output: String,
+}
+
+#[cfg(windows)]
+fn vcvarsall_from_compiler(compiler: &str) -> Option<PathBuf> {
+    let mut dir = Path::new(compiler).parent()?;
+    loop {
+        let candidate = dir
+            .join("VC")
+            .join("Auxiliary")
+            .join("Build")
+            .join("vcvarsall.bat");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        dir = dir.parent()?;
+    }
+}
+
+#[cfg(windows)]
+fn vcvarsall_from_vswhere() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(program_files) = std::env::var_os("ProgramFiles(x86)") {
+        candidates.push(
+            PathBuf::from(program_files)
+                .join("Microsoft Visual Studio")
+                .join("Installer")
+                .join("vswhere.exe"),
+        );
+    }
+    candidates.push(PathBuf::from("vswhere.exe"));
+
+    for vswhere in candidates {
+        let Ok(output) = std::process::Command::new(&vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let candidate = PathBuf::from(root)
+            .join("VC")
+            .join("Auxiliary")
+            .join("Build")
+            .join("vcvarsall.bat");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn msvc_environment(toolchain: &Toolchain) -> Result<MsvcEnvironment, String> {
+    if !is_msvc_toolchain(toolchain) {
+        return Ok(MsvcEnvironment {
+            vars: Vec::new(),
+            command: None,
+            output: String::new(),
+        });
+    }
+
+    let vcvarsall = vcvarsall_from_compiler(&toolchain.path)
+        .or_else(vcvarsall_from_vswhere)
+        .ok_or_else(|| "Could not find Visual Studio vcvarsall.bat".to_string())?;
+    let target_arch = match toolchain.arch.as_deref() {
+        Some("x86") => "x86",
+        Some("arm64") => "arm64",
+        _ => "x64",
+    };
+    let display_command = format!("call \"{}\" {target_arch}", vcvarsall.display(),);
+    let command = format!("{display_command} && set");
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.args(["/d", "/c"]);
+    // Command's normal Windows escaping turns these quotes into literal `\"`
+    // for cmd.exe. Pass the command verbatim so `call` can resolve paths with
+    // spaces, such as Program Files Visual Studio installations.
+    cmd.raw_arg(&command);
+    let output = cmd
+        .output()
+        .map_err(|error| format!("Failed to run vcvarsall.bat: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "vcvarsall.bat failed for {target_arch}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    let output_text = String::from_utf8_lossy(&output.stdout).to_string();
+    let environment = output_text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    Ok(MsvcEnvironment {
+        vars: environment,
+        command: Some(display_command),
+        output: output_text
+            .lines()
+            .filter(|line| !line.contains('='))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    })
+}
+
+#[cfg(not(windows))]
+fn msvc_environment(_toolchain: &Toolchain) -> Result<MsvcEnvironment, String> {
+    Ok(MsvcEnvironment {
+        vars: Vec::new(),
+        command: None,
+        output: String::new(),
+    })
+}
+
+fn msvc_environment_from_cache(
+    cache: &std::collections::HashMap<String, String>,
+) -> Result<MsvcEnvironment, String> {
+    let compiler = cache.get("CMAKE_C_COMPILER").cloned().unwrap_or_default();
+    let toolchain = Toolchain {
+        id: String::new(),
+        name: String::new(),
+        version: String::new(),
+        path: compiler,
+        cxx: None,
+        generator: cache.get("CMAKE_GENERATOR").cloned(),
+        arch: cache.get("CMAKE_GENERATOR_PLATFORM").cloned(),
+        triple: None,
+        toolset: None,
+    };
+    msvc_environment(&toolchain)
+}
+
+fn append_msvc_environment_output(header: &mut String, environment: &MsvcEnvironment) {
+    let Some(command) = &environment.command else {
+        return;
+    };
+    header.push_str("\n$ ");
+    header.push_str(command);
+    if !environment.output.is_empty() {
+        header.push('\n');
+        header.push_str(&environment.output);
+    }
+    header.push_str("\nMSVC developer environment initialized");
 }
 
 fn env_diagnostics() -> String {
@@ -1050,7 +1246,7 @@ fn start_configure_flow(siv: &mut Cursive, delete_build_dir_first: bool) {
     let project_dir = std::env::current_dir().unwrap_or_default();
     let build_type = selection(siv, "build_type");
     let (had_targets_before, selected_target_before) = current_target_selection_state(siv);
-    let Some(toolchain) = selected_toolchain(siv) else {
+    let Some(toolchain) = selected_toolchain(siv).map(|tc| configured_toolchain(siv, tc)) else {
         set_status(siv, "No toolchain selected");
         return;
     };
@@ -1113,16 +1309,28 @@ fn start_configure_flow(siv: &mut Cursive, delete_build_dir_first: bool) {
             clear_build_cache(&build_dir);
         }
 
+        let msvc_env = match msvc_environment(&toolchain) {
+            Ok(environment) => environment,
+            Err(error) => {
+                let _ = sink.send(Box::new(move |siv| {
+                    append_output(siv, format!("MSVC environment setup failed: {error}"));
+                    set_status(siv, "Configure skipped: MSVC environment setup failed");
+                    finish_running(siv);
+                }));
+                return;
+            }
+        };
         let cmdline = format_command(&args);
         let mut header = format!("{}\n$ {cmdline}", env_diagnostics());
         for note in pre_notes {
             header.push('\n');
             header.push_str(&note);
         }
+        append_msvc_environment_output(&mut header, &msvc_env);
 
         let mut cmd = std::process::Command::new("cmake");
         cmd.args(&args);
-        clean_cmake_env(&mut cmd);
+        clean_cmake_env(&mut cmd, &msvc_env.vars);
 
         let result = run_cmake_command(&sink, cmd, &header, stop);
 
@@ -1177,7 +1385,7 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
     let target = selection(siv, "target");
     let build_type = selection(siv, "build_type");
     let toolchain = if needs_configure {
-        let Some(tc) = selected_toolchain(siv) else {
+        let Some(tc) = selected_toolchain(siv).map(|tc| configured_toolchain(siv, tc)) else {
             set_status(siv, "No build folder and no toolchain selected");
             return;
         };
@@ -1218,15 +1426,28 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
             args.push("-DCMAKE_EXPORT_COMPILE_COMMANDS:BOOL=TRUE".to_string());
             args.extend(configure_compiler_args(&toolchain));
 
+            let msvc_env = match msvc_environment(&toolchain) {
+                Ok(environment) => environment,
+                Err(error) => {
+                    let _ = sink.send(Box::new(move |siv| {
+                        append_output(siv, format!("MSVC environment setup failed: {error}"));
+                        set_status(siv, "Build skipped: MSVC environment setup failed");
+                        finish_running(siv);
+                    }));
+                    return;
+                }
+            };
+
             let cmdline = format_command(&args);
-            let header = format!(
+            let mut header = format!(
                 "{}\nNo build folder found, auto-running configure before build\n$ {cmdline}",
                 env_diagnostics()
             );
+            append_msvc_environment_output(&mut header, &msvc_env);
 
             let mut configure_cmd = std::process::Command::new("cmake");
             configure_cmd.args(&args);
-            clean_cmake_env(&mut configure_cmd);
+            clean_cmake_env(&mut configure_cmd, &msvc_env.vars);
 
             let configure_result =
                 run_cmake_command(&sink, configure_cmd, &header, Arc::clone(&stop));
@@ -1261,6 +1482,17 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
         let is_vs = cache
             .get("CMAKE_GENERATOR")
             .is_some_and(|g| g.contains("Visual Studio"));
+        let msvc_env = match msvc_environment_from_cache(&cache) {
+            Ok(environment) => environment,
+            Err(error) => {
+                let _ = sink.send(Box::new(move |siv| {
+                    append_output(siv, format!("MSVC environment setup failed: {error}"));
+                    set_status(siv, "Build skipped: MSVC environment setup failed");
+                    finish_running(siv);
+                }));
+                return;
+            }
+        };
 
         if clean_first {
             let mut clean_cmd = std::process::Command::new("cmake");
@@ -1272,7 +1504,7 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
             if is_vs {
                 clean_cmd.arg("--config").arg(&build_type);
             }
-            clean_cmake_env(&mut clean_cmd);
+            clean_cmake_env(&mut clean_cmd, &msvc_env.vars);
             let mut clean_cmdline = format!(
                 "$ cmake --build {} --target clean",
                 build_dir.to_string_lossy()
@@ -1280,6 +1512,7 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
             if is_vs {
                 clean_cmdline.push_str(&format!(" --config {}", build_type));
             }
+            append_msvc_environment_output(&mut clean_cmdline, &msvc_env);
             let clean_result =
                 run_cmake_command(&sink, clean_cmd, &clean_cmdline, Arc::clone(&stop));
             match clean_result {
@@ -1323,7 +1556,7 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
             cmd.arg("--config").arg(&build_type);
         }
         cmd.arg("--parallel").arg(parallel_jobs.to_string());
-        clean_cmake_env(&mut cmd);
+        clean_cmake_env(&mut cmd, &msvc_env.vars);
         cmd.env("CMAKE_BUILD_PARALLEL_LEVEL", parallel_jobs.to_string());
 
         let mut build_cmdline = format!("$ cmake --build {}", build_dir.to_string_lossy());
@@ -1344,6 +1577,7 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
         }
         build_cmdline.push_str(&format!(" --parallel {}", parallel_jobs));
         build_cmdline.push_str(&format!("  # CMAKE_BUILD_PARALLEL_LEVEL={}", parallel_jobs));
+        append_msvc_environment_output(&mut build_cmdline, &msvc_env);
 
         let result = run_cmake_command(&sink, cmd, &build_cmdline, stop);
 
@@ -1431,10 +1665,14 @@ fn current_parallel_jobs(siv: &mut Cursive) -> usize {
         .unwrap_or(1)
 }
 
-fn save_parallel_jobs_from_settings(siv: &mut Cursive) {
+fn save_settings(siv: &mut Cursive) {
     let mut raw = String::new();
     siv.call_on_name("settings_parallel_jobs", |v: &mut EditView| {
         raw = v.get_content().to_string();
+    });
+    let mut generator = String::new();
+    siv.call_on_name("settings_generator", |v: &mut EditView| {
+        generator = v.get_content().trim().to_string();
     });
 
     let trimmed = raw.trim();
@@ -1449,10 +1687,12 @@ fn save_parallel_jobs_from_settings(siv: &mut Cursive) {
 
     if let Some(state) = siv.user_data::<UiState>() {
         state.app_config.parallel_jobs = parsed;
+        state.app_config.generator = generator.clone();
         save_app_config(&state.app_config);
     } else {
         let cfg = AppConfig {
             parallel_jobs: parsed,
+            generator: generator.clone(),
             ..AppConfig::default()
         };
         save_app_config(&cfg);
@@ -1465,7 +1705,15 @@ fn save_parallel_jobs_from_settings(siv: &mut Cursive) {
     }
 
     siv.pop_layer();
-    set_status(siv, format!("Saved settings: parallel_jobs={parsed}"));
+    let generator_label = if generator.is_empty() {
+        "auto".to_string()
+    } else {
+        generator
+    };
+    set_status(
+        siv,
+        format!("Saved settings: parallel_jobs={parsed}, generator={generator_label}"),
+    );
 }
 
 fn on_parallel_jobs_edit(siv: &mut Cursive, content: &str, _cursor: usize) {
@@ -1505,6 +1753,10 @@ fn rescan_toolchains(siv: &mut Cursive) {
 
 fn on_settings(siv: &mut Cursive) {
     let current_jobs = current_parallel_jobs(siv);
+    let current_generator = siv
+        .user_data::<UiState>()
+        .map(|state| state.app_config.generator.clone())
+        .unwrap_or_default();
     let content = LinearLayout::vertical()
         .child(TextView::new("Parallel build jobs:"))
         .child(
@@ -1515,12 +1767,17 @@ fn on_settings(siv: &mut Cursive) {
                 .fixed_width(12),
         )
         .child(DummyView.fixed_height(1))
+        .child(TextView::new("CMake generator (empty: toolchain default):"))
+        .child(
+            EditView::new()
+                .content(current_generator)
+                .with_name("settings_generator")
+                .fixed_width(36),
+        )
+        .child(DummyView.fixed_height(1))
         .child(
             LinearLayout::horizontal()
-                .child(Button::new_raw(
-                    "[ Save ]",
-                    save_parallel_jobs_from_settings,
-                ))
+                .child(Button::new_raw("[ Save ]", save_settings))
                 .child(DummyView.fixed_width(1))
                 .child(Button::new_raw("[ Rescan Toolchains ]", |s| {
                     s.pop_layer();
