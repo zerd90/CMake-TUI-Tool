@@ -80,6 +80,9 @@ fn enforce_terminal_height_policy(siv: &mut Cursive, height: usize) {
     if height < MIN_TERMINAL_HEIGHT {
         let msg =
             format!("Terminal height {height} is below minimum {MIN_TERMINAL_HEIGHT}; exiting");
+        if let Some(kind) = running_kind(siv) {
+            request_stop(siv, kind);
+        }
         if let Some(state) = siv.user_data::<UiState>() {
             state.exit_notice = Some(msg.clone());
         }
