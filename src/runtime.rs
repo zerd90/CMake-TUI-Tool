@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -91,19 +91,37 @@ fn decode_command_output(bytes: &[u8]) -> String {
 
 fn read_stream_lines<R: std::io::Read>(reader: R, on_line: Arc<dyn Fn(String) + Send + Sync>) {
     let mut reader = BufReader::new(reader);
-    let mut buf = Vec::new();
+    let mut bytes = [0; 4096];
+    let mut line = Vec::new();
+    let mut skip_line_feed = false;
     loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
+        match reader.read(&mut bytes) {
             Ok(0) => break,
-            Ok(_) => {
-                let line = decode_command_output(&buf)
-                    .trim_end_matches(['\r', '\n'])
-                    .to_string();
-                on_line(line);
+            Ok(size) => {
+                for &byte in &bytes[..size] {
+                    match byte {
+                        b'\r' => {
+                            on_line(decode_command_output(&line));
+                            line.clear();
+                            skip_line_feed = true;
+                        }
+                        b'\n' if skip_line_feed => skip_line_feed = false,
+                        b'\n' => {
+                            on_line(decode_command_output(&line));
+                            line.clear();
+                        }
+                        _ => {
+                            skip_line_feed = false;
+                            line.push(byte);
+                        }
+                    }
+                }
             }
             Err(_) => break,
         }
+    }
+    if !line.is_empty() {
+        on_line(decode_command_output(&line));
     }
 }
 

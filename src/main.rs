@@ -1372,16 +1372,21 @@ fn run_program_command(
         let header = header.to_string();
         let _ = sink.send(Box::new(move |siv| append_output(siv, header)));
     }
-    let sink_for_output = sink.clone();
-    let on_output = Arc::new(move |text: String| {
-        let sink = sink_for_output.clone();
-        let _ = sink.send(Box::new(move |siv| append_output_text(siv, text)));
-    });
     let result = if is_windows_gui_program(program) {
         let mut command = std::process::Command::new(program);
         command.current_dir(cwd);
-        run_command_with_cancel(command, stop, on_output)
+        let sink_for_line = sink.clone();
+        let on_line = Arc::new(move |line: String| {
+            let sink = sink_for_line.clone();
+            let _ = sink.send(Box::new(move |siv| append_output(siv, line)));
+        });
+        run_command_with_cancel(command, stop, on_line)
     } else {
+        let sink_for_output = sink.clone();
+        let on_output = Arc::new(move |text: String| {
+            let sink = sink_for_output.clone();
+            let _ = sink.send(Box::new(move |siv| append_output_text(siv, text)));
+        });
         run_pty_command_with_cancel(program, cwd, stop, on_output)
     };
     match result {
@@ -2559,6 +2564,10 @@ fn on_target_hotkey(siv: &mut Cursive) {
     focus_and_open_popup(siv, "target", "Target");
 }
 
+fn on_run_target_hotkey(siv: &mut Cursive) {
+    focus_and_open_popup(siv, "run_target", "Run target");
+}
+
 fn main() {
     reject_startup_if_too_small();
 
@@ -2695,6 +2704,7 @@ fn main() {
     siv.add_global_callback(Event::Char('g'), on_toolchain_hotkey);
     siv.add_global_callback(Event::Char('b'), on_build_type_hotkey);
     siv.add_global_callback(Event::Char('t'), on_target_hotkey);
+    siv.add_global_callback(Event::Char('r'), on_run_target_hotkey);
     siv.add_global_callback(Event::CtrlChar('t'), on_configure);
     siv.add_global_callback(Event::CtrlChar('b'), on_build);
     siv.add_global_callback(Event::CtrlChar('r'), on_run);
