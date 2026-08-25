@@ -20,7 +20,7 @@ and executable targets while streaming output live.
 - **Target handling**: Reads targets from generator output, keeps `all` and
   `install` prioritized, and preserves selected build target when possible.
 - **Run targets**: Uses the CMake File API to list executable targets and their
-  build paths. Installed executables appear as separate `(安装)` entries; Run
+  build paths. Installed executables appear as separate `(install)` entries; Run
   builds the selected executable, or `install` for an installed entry, before
   starting it from the project root.
 - **Workspace-aware persistence**: Stores per-workspace build type, build target,

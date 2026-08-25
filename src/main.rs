@@ -21,7 +21,9 @@ use cursive::views::{
 };
 use cursive::{CbSink, Cursive};
 
-use cmake_tui_tool::runtime::{RunResult, run_command_with_cancel};
+use cmake_tui_tool::runtime::{
+    RunResult, is_windows_gui_program, run_command_with_cancel, run_pty_command_with_cancel,
+};
 use cmake_tui_tool::{
     AppConfig, Toolchain, compiler_stem, configure_compiler_args, is_multi_config, load_app_config,
     load_config, parse_cmake_cache, save_app_config, save_config, scan_toolchains,
@@ -705,7 +707,7 @@ fn scan_executable_targets_from_codemodel(build_dir: &Path) -> Vec<RunTarget> {
                 } else {
                     Path::new(prefix).join(destination).join(file_name)
                 };
-                let install_name = format!("{name} (安装)");
+                let install_name = format!("{name} (install)");
                 if seen.insert(install_name.clone()) {
                     targets.push(RunTarget {
                         name: install_name,
@@ -1229,11 +1231,39 @@ fn clear_output(siv: &mut Cursive) {
     siv.call_on_name("output", |v: &mut TextView| v.set_content(""));
 }
 
+fn expand_output_tabs(text: &str) -> String {
+    const TAB_WIDTH: usize = 4;
+
+    let mut expanded = String::with_capacity(text.len());
+    let mut column = 0;
+    for ch in text.chars() {
+        match ch {
+            '\t' => {
+                let spaces = TAB_WIDTH - (column % TAB_WIDTH);
+                expanded.extend(std::iter::repeat_n(' ', spaces));
+                column += spaces;
+            }
+            '\n' => {
+                expanded.push(ch);
+                column = 0;
+            }
+            _ => {
+                expanded.push(ch);
+                column += 1;
+            }
+        }
+    }
+    expanded
+}
+
 fn append_output(siv: &mut Cursive, line: impl Into<String>) {
+    append_output_text(siv, format!("{}\n", line.into()));
+}
+
+fn append_output_text(siv: &mut Cursive, text: impl Into<String>) {
     siv.call_on_name("output", |v: &mut TextView| {
         let mut content = v.get_content().source().to_string();
-        content.push_str(&line.into());
-        content.push('\n');
+        content.push_str(&expand_output_tabs(&text.into().replace("\r\n", "\n")));
         v.set_content(content);
     });
     siv.call_on_name("output_scroll", |v: &mut OutputScrollNamedView| {
@@ -1332,12 +1362,37 @@ fn run_cmake_command(
 
 fn run_program_command(
     sink: &CbSink,
-    mut cmd: std::process::Command,
+    program: &Path,
+    cwd: &Path,
     header: &str,
     stop: Arc<AtomicBool>,
 ) -> RunResult {
-    cmd.stdin(Stdio::null());
-    run_cmake_command(sink, cmd, header, stop)
+    if !header.is_empty() {
+        let sink = sink.clone();
+        let header = header.to_string();
+        let _ = sink.send(Box::new(move |siv| append_output(siv, header)));
+    }
+    let sink_for_output = sink.clone();
+    let on_output = Arc::new(move |text: String| {
+        let sink = sink_for_output.clone();
+        let _ = sink.send(Box::new(move |siv| append_output_text(siv, text)));
+    });
+    let result = if is_windows_gui_program(program) {
+        let mut command = std::process::Command::new(program);
+        command.current_dir(cwd);
+        run_command_with_cancel(command, stop, on_output)
+    } else {
+        run_pty_command_with_cancel(program, cwd, stop, on_output)
+    };
+    match result {
+        Ok(result) => result,
+        Err(error) => {
+            let message = format!("Failed to start program: {error}");
+            let sink = sink.clone();
+            let _ = sink.send(Box::new(move |siv| set_status(siv, message)));
+            RunResult::Failed
+        }
+    }
 }
 
 fn clear_build_cache(build_dir: &Path) {
@@ -2184,14 +2239,12 @@ fn start_run_flow(siv: &mut Cursive) {
         }
 
         let program_path = PathBuf::from(&run_target.path);
-        let mut program = std::process::Command::new(&program_path);
-        program.current_dir(&project_dir);
         let header = format!("$ {}", display_path(&program_path));
         let _ = sink.send(Box::new(|siv| {
             clear_output(siv);
             set_status(siv, "Running program...");
         }));
-        let result = run_program_command(&sink, program, &header, stop);
+        let result = run_program_command(&sink, &program_path, &project_dir, &header, stop);
         let elapsed = started.elapsed();
         let _ = sink.send(Box::new(move |siv| {
             let secs = elapsed.as_secs_f32();
