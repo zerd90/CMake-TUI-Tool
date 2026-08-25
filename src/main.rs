@@ -1,21 +1,23 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::process::exit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 #[cfg(unix)]
 use std::time::Duration;
 
-use cursive::event::{Event, Key};
+use cursive::event::{Event, EventResult, EventTrigger, Key, MouseEvent};
 use cursive::theme::{BaseColor, BorderStyle, Color, PaletteColor, Theme};
 use cursive::traits::{Nameable, Resizable};
+use cursive::view::Scrollable;
 use cursive::views::{
     Button, Dialog, DummyView, EditView, Layer, LinearLayout, NamedView, OnEventView, Panel,
-    ScrollView, SelectView, TextView, ThemedView,
+    ScrollView, TextView, ThemedView,
 };
 use cursive::{CbSink, Cursive};
 
@@ -45,6 +47,20 @@ use std::os::fd::AsRawFd;
 enum RunKind {
     Configure,
     Build,
+    Run,
+}
+
+#[derive(Clone)]
+struct RunTarget {
+    name: String,
+    path: String,
+    build_target: String,
+}
+
+#[derive(Clone)]
+struct SelectorItem {
+    label: String,
+    value: String,
 }
 
 struct RunningState {
@@ -57,9 +73,13 @@ struct UiState {
     running: Option<RunningState>,
     exit_notice: Option<String>,
     terminal_bg: Option<Color>,
+    run_target: String,
+    run_targets: Vec<RunTarget>,
+    selectors: HashMap<String, (String, Vec<SelectorItem>)>,
+    toolchains: Vec<Toolchain>,
 }
 
-type OutputScrollNamedView = NamedView<ScrollView<NamedView<TextView>>>;
+type OutputScrollNamedView = NamedView<OnEventView<ScrollView<NamedView<TextView>>>>;
 
 const MIN_TERMINAL_HEIGHT: usize = 16;
 
@@ -408,64 +428,51 @@ fn populate_toolchains(siv: &mut Cursive, list: Vec<Toolchain>) {
             (name, arch, tc)
         })
         .collect();
-    let name_width = labels
+    let items = labels
         .iter()
-        .map(|(name, _, _)| name.len())
-        .max()
-        .unwrap_or(0);
-    let arch_width = labels
-        .iter()
-        .map(|(_, arch, _)| arch.len())
-        .max()
-        .unwrap_or(0);
-
-    siv.call_on_name("toolchain", |v: &mut SelectView<Toolchain>| {
-        v.clear();
-        for (name, arch, tc) in labels {
-            let label = format!("{name:<name_width$}  {arch:<arch_width$}  {}", tc.path);
-            v.add_item(label, tc);
-        }
-    });
+        .map(|(name, arch, tc)| SelectorItem {
+            // Separators are stable across terminal fonts and Unicode widths.
+            label: format!("{name} | {arch} | {}", tc.path),
+            value: tc.path.clone(),
+        })
+        .collect();
+    let toolchains = labels.into_iter().map(|(_, _, tc)| tc).collect();
+    populate_selector(siv, "toolchain", items);
+    if let Some(state) = siv.user_data::<UiState>() {
+        state.toolchains = toolchains;
+    }
 }
 
 fn select_by_value(siv: &mut Cursive, name: &str, target: &str) {
-    siv.call_on_name(name, |v: &mut SelectView<String>| {
-        for i in 0..v.len() {
-            if let Some((_, value)) = v.get_item(i)
-                && value.as_str() == target
-            {
-                v.set_selection(i);
-                break;
-            }
-        }
-    });
+    set_selector_value(siv, name, target);
 }
 
 fn select_toolchain_by_stem(siv: &mut Cursive, stem: &str) {
-    siv.call_on_name("toolchain", |v: &mut SelectView<Toolchain>| {
-        for i in 0..v.len() {
-            if let Some((_, value)) = v.get_item(i)
-                && compiler_stem(&value.path).as_deref() == Some(stem)
-            {
-                v.set_selection(i);
-                break;
-            }
-        }
+    let path = siv.user_data::<UiState>().and_then(|state| {
+        state
+            .toolchains
+            .iter()
+            .find(|toolchain| compiler_stem(&toolchain.path).as_deref() == Some(stem))
+            .map(|toolchain| toolchain.path.clone())
     });
+    if let Some(path) = path {
+        set_selector_value(siv, "toolchain", &path);
+    }
 }
 
 fn select_toolchain_by_id_arch(siv: &mut Cursive, id: &str, arch: &str) {
-    siv.call_on_name("toolchain", |v: &mut SelectView<Toolchain>| {
-        for i in 0..v.len() {
-            if let Some((_, value)) = v.get_item(i)
-                && value.id == id
-                && (arch.is_empty() || value.arch.as_deref() == Some(arch))
-            {
-                v.set_selection(i);
-                break;
-            }
-        }
+    let path = siv.user_data::<UiState>().and_then(|state| {
+        state
+            .toolchains
+            .iter()
+            .find(|toolchain| {
+                toolchain.id == id && (arch.is_empty() || toolchain.arch.as_deref() == Some(arch))
+            })
+            .map(|toolchain| toolchain.path.clone())
     });
+    if let Some(path) = path {
+        set_selector_value(siv, "toolchain", &path);
+    }
 }
 
 fn restore_from_cache(siv: &mut Cursive) {
@@ -571,6 +578,147 @@ fn scan_targets_from_cmake_help(build_dir: &Path) -> Vec<String> {
     parse_cmake_target_help(&format!("{}\n{}", stdout, stderr))
 }
 
+fn request_cmake_codemodel(build_dir: &Path) {
+    let query_dir = build_dir
+        .join(".cmake")
+        .join("api")
+        .join("v1")
+        .join("query");
+    if std::fs::create_dir_all(&query_dir).is_ok() {
+        let _ = std::fs::write(query_dir.join("codemodel-v2"), "");
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn scan_executable_targets_from_codemodel(build_dir: &Path) -> Vec<RunTarget> {
+    let reply_dir = build_dir
+        .join(".cmake")
+        .join("api")
+        .join("v1")
+        .join("reply");
+    let Ok(entries) = std::fs::read_dir(&reply_dir) else {
+        return Vec::new();
+    };
+    let Some(index_file) = entries.flatten().map(|entry| entry.path()).find(|path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("index-"))
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+    }) else {
+        return Vec::new();
+    };
+    let Ok(index) = std::fs::read_to_string(index_file) else {
+        return Vec::new();
+    };
+    let Ok(index) = serde_json::from_str::<serde_json::Value>(&index) else {
+        return Vec::new();
+    };
+    let Some(codemodel_file) = index
+        .pointer("/reply/codemodel-v2/jsonFile")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Vec::new();
+    };
+    let Ok(codemodel) = std::fs::read_to_string(reply_dir.join(codemodel_file)) else {
+        return Vec::new();
+    };
+    let Ok(codemodel) = serde_json::from_str::<serde_json::Value>(&codemodel) else {
+        return Vec::new();
+    };
+
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    for configuration in codemodel
+        .get("configurations")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        for target in configuration
+            .get("targets")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(target_file) = target.get("jsonFile").and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let Ok(target) = std::fs::read_to_string(reply_dir.join(target_file)) else {
+                continue;
+            };
+            let Ok(target) = serde_json::from_str::<serde_json::Value>(&target) else {
+                continue;
+            };
+            if target.get("type").and_then(serde_json::Value::as_str) != Some("EXECUTABLE") {
+                continue;
+            }
+            let Some(name) = target.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(artifact) = target
+                .pointer("/artifacts/0/path")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let artifact = Path::new(artifact);
+            let build_path = if artifact.is_absolute() {
+                artifact.to_path_buf()
+            } else {
+                build_dir.join(artifact)
+            };
+            if seen.insert(name.to_string()) {
+                targets.push(RunTarget {
+                    name: name.to_string(),
+                    path: display_path(&build_path),
+                    build_target: name.to_string(),
+                });
+            }
+
+            let Some(prefix) = target
+                .pointer("/install/prefix/path")
+                .and_then(serde_json::Value::as_str)
+            else {
+                continue;
+            };
+            let Some(file_name) = build_path.file_name() else {
+                continue;
+            };
+            for destination in target
+                .pointer("/install/destinations")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(destination) = destination.get("path").and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let destination = Path::new(destination);
+                let install_path = if destination.is_absolute() {
+                    destination.join(file_name)
+                } else {
+                    Path::new(prefix).join(destination).join(file_name)
+                };
+                let install_name = format!("{name} (安装)");
+                if seen.insert(install_name.clone()) {
+                    targets.push(RunTarget {
+                        name: install_name,
+                        path: display_path(&install_path),
+                        build_target: "install".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    targets
+}
+
 fn extract_xml_attr(s: &str, name: &str) -> Option<String> {
     let pattern = format!("{}=\"", name);
     let start = s.find(&pattern)? + pattern.len();
@@ -646,14 +794,294 @@ fn scan_targets_from_build(build_dir: &Path) -> Vec<String> {
     scan_targets_from_cmake_help(build_dir)
 }
 
-fn populate_targets(siv: &mut Cursive, targets: Vec<String>) {
-    let targets = prioritize_targets(targets);
-    siv.call_on_name("target", |v: &mut SelectView<String>| {
-        v.clear();
-        for t in targets {
-            v.add_item(t.clone(), t);
+fn scan_executable_targets_from_build(build_dir: &Path) -> Vec<RunTarget> {
+    scan_executable_targets_from_codemodel(build_dir)
+}
+
+fn spawn_startup_executable_target_scan(siv: &mut Cursive, project_dir: PathBuf) {
+    let build_dir = project_dir.join("build");
+    if !build_dir.join("CMakeCache.txt").is_file() {
+        return;
+    }
+
+    request_cmake_codemodel(&build_dir);
+    let sink = siv.cb_sink().clone();
+    std::thread::spawn(move || {
+        let refreshed = std::process::Command::new("cmake")
+            .arg("-S")
+            .arg(project_dir)
+            .arg("-B")
+            .arg(&build_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !refreshed {
+            return;
         }
+
+        let targets = scan_executable_targets_from_build(&build_dir);
+        let _ = sink.send(Box::new(move |siv| populate_run_targets(siv, targets)));
     });
+}
+
+fn populate_targets(siv: &mut Cursive, targets: Vec<String>) {
+    let items = prioritize_targets(targets)
+        .into_iter()
+        .map(|target| SelectorItem {
+            label: target.clone(),
+            value: target,
+        })
+        .collect();
+    populate_selector(siv, "target", items);
+}
+
+fn set_run_target(siv: &mut Cursive, target: String) {
+    siv.call_on_name("run_target", |v: &mut Button| {
+        v.set_label_raw(target.clone())
+    });
+    if let Some(state) = siv.user_data::<UiState>() {
+        state.run_target = target;
+    }
+}
+
+fn remember_run_target_selection(siv: &mut Cursive) {
+    let workspace = current_workspace_dir();
+    let build_type = selection(siv, "build_type");
+    let target = selection(siv, "target");
+    let run_target = siv
+        .user_data::<UiState>()
+        .map(|state| state.run_target.clone())
+        .unwrap_or_default();
+    if let Some(state) = siv.user_data::<UiState>() {
+        state
+            .app_config
+            .remember_workspace_build(&workspace, &build_type, &target, &run_target);
+        save_app_config(&state.app_config);
+    }
+}
+
+fn populate_run_targets(siv: &mut Cursive, targets: Vec<RunTarget>) {
+    let selected = siv
+        .user_data::<UiState>()
+        .map(|state| state.run_target.clone())
+        .unwrap_or_default();
+    let selected = if selected.is_empty() {
+        let workspace = current_workspace_dir();
+        siv.user_data::<UiState>()
+            .and_then(|state| state.app_config.workspace_build(&workspace))
+            .map(|entry| entry.run_target.clone())
+            .unwrap_or_default()
+    } else {
+        selected
+    };
+    let selected = targets
+        .iter()
+        .find(|target| target.name == selected)
+        .map(|target| target.name.clone())
+        .or_else(|| targets.first().map(|target| target.name.clone()))
+        .unwrap_or_default();
+    set_run_target(siv, selected);
+    if let Some(state) = siv.user_data::<UiState>() {
+        state.run_targets = targets;
+    }
+}
+
+fn set_selector_value(siv: &mut Cursive, name: &str, value: &str) {
+    let label = siv.user_data::<UiState>().and_then(|state| {
+        state.selectors.get(name).and_then(|(_, items)| {
+            items
+                .iter()
+                .find(|item| item.value == value)
+                .map(|item| item.label.clone())
+        })
+    });
+    let Some(label) = label else {
+        return;
+    };
+    siv.call_on_name(name, |view: &mut Button| view.set_label_raw(label));
+    if let Some(state) = siv.user_data::<UiState>()
+        && let Some(selector) = state.selectors.get_mut(name)
+    {
+        selector.0 = value.to_string();
+    }
+}
+
+fn populate_selector(siv: &mut Cursive, name: &str, items: Vec<SelectorItem>) {
+    let previous = siv
+        .user_data::<UiState>()
+        .and_then(|state| state.selectors.get(name).map(|selector| selector.0.clone()))
+        .unwrap_or_default();
+    if let Some(state) = siv.user_data::<UiState>() {
+        state
+            .selectors
+            .insert(name.to_string(), (previous.clone(), items));
+    }
+    if !previous.is_empty() {
+        set_selector_value(siv, name, &previous);
+    } else if let Some(value) = siv.user_data::<UiState>().and_then(|state| {
+        state
+            .selectors
+            .get(name)
+            .and_then(|(_, items)| items.first())
+            .map(|item| item.value.clone())
+    }) {
+        set_selector_value(siv, name, &value);
+    }
+}
+
+fn selector_value(siv: &mut Cursive, name: &str) -> String {
+    siv.user_data::<UiState>()
+        .and_then(|state| state.selectors.get(name).map(|selector| selector.0.clone()))
+        .unwrap_or_default()
+}
+
+fn open_selector_popup(siv: &mut Cursive, name: &'static str, title: &'static str) {
+    let Some((selected, items)) = siv
+        .user_data::<UiState>()
+        .and_then(|state| state.selectors.get(name).cloned())
+    else {
+        set_status(siv, format!("{title} selector is not available"));
+        return;
+    };
+    let mut list = LinearLayout::vertical();
+    let mut selected_view = None;
+    for (index, item) in items.into_iter().enumerate() {
+        let view_name = format!("{name}_option_{index}");
+        if item.value == selected {
+            selected_view = Some(view_name.clone());
+        }
+        let value = item.value;
+        list.add_child(
+            Button::new_raw(item.label, move |siv| {
+                set_selector_value(siv, name, &value);
+                siv.pop_layer();
+            })
+            .with_name(view_name),
+        );
+    }
+    let dialog = OnEventView::new(Dialog::around(list.scrollable()).title(title)).on_pre_event(
+        Event::Key(Key::Esc),
+        |siv| {
+            siv.pop_layer();
+        },
+    );
+    siv.add_layer(dialog);
+    if let Some(view_name) = selected_view {
+        let _ = siv.focus_name(&view_name);
+    }
+}
+
+fn open_toolchain_popup(siv: &mut Cursive) {
+    let selected = selector_value(siv, "toolchain");
+    let toolchains = siv
+        .user_data::<UiState>()
+        .map(|state| state.toolchains.clone())
+        .unwrap_or_default();
+    if toolchains.is_empty() {
+        set_status(siv, "Toolchain selector is not available");
+        return;
+    }
+
+    let rows: Vec<_> = toolchains
+        .into_iter()
+        .map(|toolchain| {
+            let name = format!("{} ({})", toolchain.name, toolchain.version);
+            let arch = toolchain
+                .triple
+                .as_deref()
+                .or(toolchain.arch.as_deref())
+                .unwrap_or("-")
+                .to_string();
+            (name, arch, toolchain.path)
+        })
+        .collect();
+    let name_width = rows
+        .iter()
+        .map(|(name, _, _)| name.len())
+        .max()
+        .unwrap_or(0);
+    let arch_width = rows
+        .iter()
+        .map(|(_, arch, _)| arch.len())
+        .max()
+        .unwrap_or(0);
+
+    let mut list = LinearLayout::vertical();
+    let mut selected_view = None;
+    for (index, (name, arch, path)) in rows.into_iter().enumerate() {
+        let view_name = format!("toolchain_option_{index}");
+        if path == selected {
+            selected_view = Some(view_name.clone());
+        }
+        let value = path.clone();
+        let row = LinearLayout::horizontal()
+            .child(
+                Button::new_raw(format!("{name:<name_width$}"), move |siv| {
+                    set_selector_value(siv, "toolchain", &value);
+                    siv.pop_layer();
+                })
+                .with_name(view_name)
+                .fixed_width(name_width),
+            )
+            .child(DummyView.fixed_width(2))
+            .child(TextView::new(format!("{arch:<arch_width$}")).fixed_width(arch_width))
+            .child(DummyView.fixed_width(2))
+            .child(TextView::new(path));
+        list.add_child(row);
+    }
+    let dialog = OnEventView::new(Dialog::around(list.scrollable()).title("Toolchain"))
+        .on_pre_event(Event::Key(Key::Esc), |siv| {
+            siv.pop_layer();
+        });
+    siv.add_layer(dialog);
+    if let Some(view_name) = selected_view {
+        let _ = siv.focus_name(&view_name);
+    }
+}
+
+fn open_run_target_popup(siv: &mut Cursive) {
+    let targets = siv
+        .user_data::<UiState>()
+        .map(|state| state.run_targets.clone())
+        .unwrap_or_default();
+    if targets.is_empty() {
+        set_status(siv, "Run target selector is not available");
+        return;
+    }
+    let selected = siv
+        .user_data::<UiState>()
+        .map(|state| state.run_target.clone())
+        .unwrap_or_default();
+    let mut list = LinearLayout::vertical();
+    let mut selected_view = None;
+    for (index, target) in targets.into_iter().enumerate() {
+        let name = target.name;
+        let path = target.path;
+        let view_name = format!("run_target_option_{index}");
+        if name == selected {
+            selected_view = Some(view_name.clone());
+        }
+        list.add_child(
+            Button::new_raw(name.clone(), move |siv| {
+                set_run_target(siv, name.clone());
+                remember_run_target_selection(siv);
+                siv.pop_layer();
+            })
+            .with_name(view_name),
+        );
+        list.add_child(TextView::new(path));
+        list.add_child(DummyView.fixed_height(1));
+    }
+    let dialog = OnEventView::new(Dialog::around(list.scrollable()).title("Run Target"))
+        .on_pre_event(Event::Key(Key::Esc), |siv| {
+            siv.pop_layer();
+        });
+    siv.add_layer(dialog);
+    if let Some(view_name) = selected_view {
+        let _ = siv.focus_name(&view_name);
+    }
 }
 
 fn prioritize_targets(targets: Vec<String>) -> Vec<String> {
@@ -682,15 +1110,14 @@ fn prioritize_targets(targets: Vec<String>) -> Vec<String> {
 }
 
 fn current_target_selection_state(siv: &mut Cursive) -> (bool, String) {
-    let mut has_items = false;
-    let mut selected = String::new();
-    siv.call_on_name("target", |v: &mut SelectView<String>| {
-        has_items = v.len() > 0;
-        if let Some(sel) = v.selection() {
-            selected = sel.to_string();
-        }
-    });
-    (has_items, selected)
+    siv.user_data::<UiState>()
+        .and_then(|state| {
+            state
+                .selectors
+                .get("target")
+                .map(|(selected, items)| (!items.is_empty(), selected.clone()))
+        })
+        .unwrap_or_default()
 }
 
 fn current_workspace_dir() -> std::path::PathBuf {
@@ -723,10 +1150,14 @@ fn restore_target_from_workspace_history(siv: &mut Cursive) {
 
 fn remember_workspace_build_selection(siv: &mut Cursive, build_type: &str, target: &str) {
     let workspace = current_workspace_dir();
+    let run_target = siv
+        .user_data::<UiState>()
+        .map(|state| state.run_target.clone())
+        .unwrap_or_default();
     if let Some(state) = siv.user_data::<UiState>() {
         state
             .app_config
-            .remember_workspace_build(&workspace, build_type, target);
+            .remember_workspace_build(&workspace, build_type, target, &run_target);
         save_app_config(&state.app_config);
     }
 }
@@ -740,21 +1171,18 @@ fn populate_targets_preserve(siv: &mut Cursive, targets: Vec<String>, selected: 
 }
 
 fn selection(siv: &mut Cursive, name: &str) -> String {
-    let mut value = String::new();
-    siv.call_on_name(name, |v: &mut SelectView<String>| {
-        if let Some(sel) = v.selection() {
-            value = sel.to_string();
-        }
-    });
-    value
+    selector_value(siv, name)
 }
 
 fn selected_toolchain(siv: &mut Cursive) -> Option<Toolchain> {
-    let mut out = None;
-    siv.call_on_name("toolchain", |v: &mut SelectView<Toolchain>| {
-        out = v.selection().map(|t| t.as_ref().clone());
-    });
-    out
+    let path = selector_value(siv, "toolchain");
+    siv.user_data::<UiState>().and_then(|state| {
+        state
+            .toolchains
+            .iter()
+            .find(|toolchain| toolchain.path == path)
+            .cloned()
+    })
 }
 
 fn configured_toolchain(siv: &mut Cursive, mut toolchain: Toolchain) -> Toolchain {
@@ -809,7 +1237,7 @@ fn append_output(siv: &mut Cursive, line: impl Into<String>) {
         v.set_content(content);
     });
     siv.call_on_name("output_scroll", |v: &mut OutputScrollNamedView| {
-        v.get_mut().scroll_to_bottom();
+        v.get_mut().get_inner_mut().scroll_to_bottom();
     });
 }
 
@@ -858,6 +1286,7 @@ fn on_stop(siv: &mut Cursive) {
         let command = match kind {
             RunKind::Configure => "configure",
             RunKind::Build => "build",
+            RunKind::Run => "run",
         };
         set_status(siv, format!("Stopping {command}..."));
         siv.call_on_name("btn_stop", |v: &mut Button| v.set_enabled(false));
@@ -899,6 +1328,16 @@ fn run_cmake_command(
             RunResult::Failed
         }
     }
+}
+
+fn run_program_command(
+    sink: &CbSink,
+    mut cmd: std::process::Command,
+    header: &str,
+    stop: Arc<AtomicBool>,
+) -> RunResult {
+    cmd.stdin(Stdio::null());
+    run_cmake_command(sink, cmd, header, stop)
 }
 
 fn clear_build_cache(build_dir: &Path) {
@@ -1001,6 +1440,26 @@ struct MsvcEnvironment {
     output: String,
 }
 
+impl Clone for MsvcEnvironment {
+    fn clone(&self) -> Self {
+        Self {
+            vars: self.vars.clone(),
+            command: self.command.clone(),
+            output: self.output.clone(),
+        }
+    }
+}
+
+static MSVC_ENVIRONMENTS: OnceLock<Mutex<HashMap<String, MsvcEnvironment>>> = OnceLock::new();
+
+fn msvc_environment_key(toolchain: &Toolchain) -> String {
+    format!(
+        "{}|{}",
+        toolchain.path.to_lowercase(),
+        toolchain.arch.as_deref().unwrap_or_default().to_lowercase(),
+    )
+}
+
 #[cfg(windows)]
 fn vcvarsall_from_compiler(compiler: &str) -> Option<PathBuf> {
     let mut dir = Path::new(compiler).parent()?;
@@ -1062,7 +1521,7 @@ fn vcvarsall_from_vswhere() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn msvc_environment(toolchain: &Toolchain) -> Result<MsvcEnvironment, String> {
+fn msvc_environment_uncached(toolchain: &Toolchain) -> Result<MsvcEnvironment, String> {
     if !is_msvc_toolchain(toolchain) {
         return Ok(MsvcEnvironment {
             vars: Vec::new(),
@@ -1113,6 +1572,27 @@ fn msvc_environment(toolchain: &Toolchain) -> Result<MsvcEnvironment, String> {
             .collect::<Vec<_>>()
             .join("\n"),
     })
+}
+
+#[cfg(windows)]
+fn msvc_environment(toolchain: &Toolchain) -> Result<MsvcEnvironment, String> {
+    if !is_msvc_toolchain(toolchain) {
+        return msvc_environment_uncached(toolchain);
+    }
+
+    let key = msvc_environment_key(toolchain);
+    let cache = MSVC_ENVIRONMENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock()
+        && let Some(environment) = cache.get(&key)
+    {
+        return Ok(environment.clone());
+    }
+
+    let environment = msvc_environment_uncached(toolchain)?;
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(key, environment.clone());
+    }
+    Ok(environment)
 }
 
 #[cfg(not(windows))]
@@ -1293,6 +1773,7 @@ fn start_configure_flow(siv: &mut Cursive, delete_build_dir_first: bool) {
             "-B".to_string(),
             build_dir.to_string_lossy().to_string(),
         ];
+        request_cmake_codemodel(&build_dir);
         if !is_multi_config(&toolchain) {
             args.push(format!("-DCMAKE_BUILD_TYPE={}", build_type));
         }
@@ -1337,7 +1818,9 @@ fn start_configure_flow(siv: &mut Cursive, delete_build_dir_first: bool) {
         match result {
             RunResult::Success => {
                 let targets = scan_targets_from_build(&build_dir);
-                let n = targets.len();
+                let executable_targets = scan_executable_targets_from_build(&build_dir);
+                let target_count = targets.len();
+                let executable_count = executable_targets.len();
                 let elapsed = started.elapsed();
                 let prev = if had_targets_before {
                     Some(selected_target_before)
@@ -1346,12 +1829,15 @@ fn start_configure_flow(siv: &mut Cursive, delete_build_dir_first: bool) {
                 };
                 let _ = sink.send(Box::new(move |siv| {
                     populate_targets_preserve(siv, targets, prev);
+                    populate_run_targets(siv, executable_targets);
                     refresh_project_name_line(siv);
                     let secs = elapsed.as_secs_f32();
                     append_output(siv, format!("Configure finished in {:.2}s", secs));
                     set_status(
                         siv,
-                        format!("Configure succeeded: {} target(s) in {:.2}s", n, secs),
+                        format!(
+                            "Configure succeeded: {target_count} target(s), {executable_count} executable(s) in {secs:.2}s"
+                        ),
                     );
                     finish_running(siv);
                 }));
@@ -1424,6 +1910,7 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
                 args.push(format!("-DCMAKE_BUILD_TYPE={}", build_type));
             }
             args.push("-DCMAKE_EXPORT_COMPILE_COMMANDS:BOOL=TRUE".to_string());
+            request_cmake_codemodel(&build_dir);
             args.extend(configure_compiler_args(&toolchain));
 
             let msvc_env = match msvc_environment(&toolchain) {
@@ -1454,10 +1941,12 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
             match configure_result {
                 RunResult::Success => {
                     let targets = scan_targets_from_build(&build_dir);
+                    let executable_targets = scan_executable_targets_from_build(&build_dir);
                     let _ = sink.send(Box::new(move |siv| {
                         if !targets.is_empty() {
                             populate_targets(siv, targets);
                         }
+                        populate_run_targets(siv, executable_targets);
                         set_status(siv, "Auto configure succeeded; starting build...");
                     }));
                 }
@@ -1603,6 +2092,128 @@ fn start_build_flow(siv: &mut Cursive, clean_first: bool) {
     });
 }
 
+fn start_run_flow(siv: &mut Cursive) {
+    let project_dir = std::env::current_dir().unwrap_or_default();
+    let build_dir = project_dir.join("build");
+    let run_target = siv.user_data::<UiState>().and_then(|state| {
+        state
+            .run_targets
+            .iter()
+            .find(|target| target.name == state.run_target)
+            .cloned()
+    });
+    let Some(run_target) = run_target else {
+        set_status(siv, "No run target selected");
+        return;
+    };
+    if !build_dir.join("CMakeCache.txt").is_file() {
+        set_status(siv, "No configured build folder (run Configure first)");
+        return;
+    }
+
+    let build_type = selection(siv, "build_type");
+    let parallel_jobs = current_parallel_jobs(siv);
+    let sink = siv.cb_sink().clone();
+    let stop = start_running(siv, RunKind::Run);
+    set_status(siv, format!("Building run target '{}'...", run_target.name));
+    clear_output(siv);
+
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let cache = parse_cmake_cache(&build_dir.join("CMakeCache.txt"));
+        let is_vs = cache
+            .get("CMAKE_GENERATOR")
+            .is_some_and(|generator| generator.contains("Visual Studio"));
+        let msvc_env = match msvc_environment_from_cache(&cache) {
+            Ok(environment) => environment,
+            Err(error) => {
+                let _ = sink.send(Box::new(move |siv| {
+                    append_output(siv, format!("MSVC environment setup failed: {error}"));
+                    set_status(siv, "Run skipped: MSVC environment setup failed");
+                    finish_running(siv);
+                }));
+                return;
+            }
+        };
+
+        let target = if is_vs && run_target.build_target == "install" {
+            "INSTALL".to_string()
+        } else {
+            run_target.build_target.clone()
+        };
+        let mut build_cmd = std::process::Command::new("cmake");
+        build_cmd
+            .arg("--build")
+            .arg(&build_dir)
+            .arg("--target")
+            .arg(&target);
+        if is_vs {
+            build_cmd.arg("--config").arg(&build_type);
+        }
+        build_cmd.arg("--parallel").arg(parallel_jobs.to_string());
+        clean_cmake_env(&mut build_cmd, &msvc_env.vars);
+        build_cmd.env("CMAKE_BUILD_PARALLEL_LEVEL", parallel_jobs.to_string());
+
+        let mut build_header = format!(
+            "$ cmake --build {} --target {}",
+            build_dir.to_string_lossy(),
+            target
+        );
+        if is_vs {
+            build_header.push_str(&format!(" --config {build_type}"));
+        }
+        build_header.push_str(&format!(" --parallel {parallel_jobs}"));
+        append_msvc_environment_output(&mut build_header, &msvc_env);
+
+        match run_cmake_command(&sink, build_cmd, &build_header, Arc::clone(&stop)) {
+            RunResult::Success => {}
+            RunResult::Cancelled => {
+                let _ = sink.send(Box::new(move |siv| {
+                    set_status(siv, "Run stopped during build");
+                    finish_running(siv);
+                }));
+                return;
+            }
+            RunResult::Failed => {
+                let _ = sink.send(Box::new(move |siv| {
+                    set_status(siv, "Run skipped: build failed");
+                    finish_running(siv);
+                }));
+                return;
+            }
+        }
+
+        let program_path = PathBuf::from(&run_target.path);
+        let mut program = std::process::Command::new(&program_path);
+        program.current_dir(&project_dir);
+        let header = format!("$ {}", display_path(&program_path));
+        let _ = sink.send(Box::new(|siv| {
+            clear_output(siv);
+            set_status(siv, "Running program...");
+        }));
+        let result = run_program_command(&sink, program, &header, stop);
+        let elapsed = started.elapsed();
+        let _ = sink.send(Box::new(move |siv| {
+            let secs = elapsed.as_secs_f32();
+            match result {
+                RunResult::Success => {
+                    append_output(siv, format!("Program finished in {secs:.2}s"));
+                    set_status(siv, format!("Run succeeded in {secs:.2}s"));
+                }
+                RunResult::Cancelled => {
+                    append_output(siv, format!("Program stopped after {secs:.2}s"));
+                    set_status(siv, format!("Run stopped after {secs:.2}s"));
+                }
+                RunResult::Failed => {
+                    append_output(siv, format!("Program failed after {secs:.2}s"));
+                    set_status(siv, format!("Run failed after {secs:.2}s"));
+                }
+            }
+            finish_running(siv);
+        }));
+    });
+}
+
 fn on_configure(siv: &mut Cursive) {
     if let Some(kind) = running_kind(siv) {
         if kind == RunKind::Configure {
@@ -1631,6 +2242,20 @@ fn on_build(siv: &mut Cursive) {
     }
 
     start_build_flow(siv, false);
+}
+
+fn on_run(siv: &mut Cursive) {
+    if let Some(kind) = running_kind(siv) {
+        if kind == RunKind::Run {
+            if request_stop(siv, RunKind::Run) {
+                set_status(siv, "Stopping run...");
+            }
+            return;
+        }
+        set_status(siv, "Another task is running; stop it first");
+        return;
+    }
+    start_run_flow(siv);
 }
 
 fn on_delete_and_configure(siv: &mut Cursive) {
@@ -1701,6 +2326,10 @@ fn save_settings(siv: &mut Cursive) {
             running: None,
             exit_notice: None,
             terminal_bg: None,
+            run_target: String::new(),
+            run_targets: Vec::new(),
+            selectors: HashMap::new(),
+            toolchains: Vec::new(),
         });
     }
 
@@ -1815,6 +2444,11 @@ fn on_commands(siv: &mut Cursive) {
         on_build(s);
     });
     build.set_enabled(!running);
+    let mut run = Button::new_raw("[ Run ]", |s| {
+        s.pop_layer();
+        on_run(s);
+    });
+    run.set_enabled(!running);
     let mut delete_configure = Button::new_raw("[ Delete and Configure ]", |s| {
         s.pop_layer();
         on_delete_and_configure(s);
@@ -1828,6 +2462,7 @@ fn on_commands(siv: &mut Cursive) {
     let content = LinearLayout::vertical()
         .child(configure)
         .child(build)
+        .child(run)
         .child(delete_configure)
         .child(clean_build);
 
@@ -1851,8 +2486,12 @@ fn focus_and_open_popup(siv: &mut Cursive, view_name: &str, label: &str) {
         set_status(siv, format!("{label} selector is not available"));
         return;
     }
-    // Popup SelectView opens on Enter after it gains focus.
-    siv.on_event(Event::Key(Key::Enter));
+    match view_name {
+        "toolchain" => open_toolchain_popup(siv),
+        "build_type" => open_selector_popup(siv, "build_type", "Build Type"),
+        "target" => open_selector_popup(siv, "target", "Build Target"),
+        _ => siv.on_event(Event::Key(Key::Enter)),
+    }
 }
 
 fn on_toolchain_hotkey(siv: &mut Cursive) {
@@ -1880,29 +2519,30 @@ fn main() {
         running: None,
         exit_notice: None,
         terminal_bg,
+        run_target: String::new(),
+        run_targets: Vec::new(),
+        selectors: HashMap::new(),
+        toolchains: Vec::new(),
     });
 
     let project_name = TextView::new("Project: ...")
         .with_name("project_name")
         .full_width();
 
-    let toolchain = SelectView::<Toolchain>::new()
-        .popup()
+    let toolchain = Button::new_raw("", open_toolchain_popup)
         .with_name("toolchain")
         .full_width();
 
-    let build_type = SelectView::<String>::new()
-        .popup()
-        .item("Debug", "debug".to_string())
-        .item("Release", "release".to_string())
-        .item("RelWithDebInfo", "relwithdebinfo".to_string())
-        .item("MinSizeRel", "minsizerel".to_string())
+    let build_type = Button::new_raw("", |s| open_selector_popup(s, "build_type", "Build Type"))
         .with_name("build_type")
         .full_width();
 
-    let target = SelectView::<String>::new()
-        .popup()
+    let target = Button::new_raw("", |s| open_selector_popup(s, "target", "Build Target"))
         .with_name("target")
+        .full_width();
+
+    let run_target = Button::new_raw("", open_run_target_popup)
+        .with_name("run_target")
         .full_width();
 
     let row1 = Panel::new(toolchain).title("Toolchain").full_width();
@@ -1910,10 +2550,32 @@ fn main() {
     let row2 = LinearLayout::horizontal()
         .child(Panel::new(build_type).title("Build Type").full_width())
         .child(DummyView.fixed_width(1))
-        .child(Panel::new(target).title("Target").full_width());
+        .child(Panel::new(target).title("Build Target").full_width())
+        .child(DummyView.fixed_width(1))
+        .child(Panel::new(run_target).title("Run Target").full_width());
 
     let output = TextView::new("").with_name("output");
-    let output_scroll = ScrollView::new(output).with_name("output_scroll");
+    let output_scroll = OnEventView::new(ScrollView::new(output))
+        .on_pre_event_inner(EventTrigger::mouse(), |scroll, event| match event {
+            Event::Mouse {
+                event: MouseEvent::WheelUp,
+                ..
+            } => {
+                let top = scroll.content_viewport().top().saturating_sub(1);
+                scroll.set_offset((0, top));
+                Some(EventResult::Consumed(None))
+            }
+            Event::Mouse {
+                event: MouseEvent::WheelDown,
+                ..
+            } => {
+                let top = scroll.content_viewport().top().saturating_add(1);
+                scroll.set_offset((0, top));
+                Some(EventResult::Consumed(None))
+            }
+            _ => None,
+        })
+        .with_name("output_scroll");
     let output_panel = Panel::new(output_scroll)
         .title("Build Output")
         .with_name("output_panel")
@@ -1951,6 +2613,22 @@ fn main() {
         .child(status_panel);
 
     siv.add_fullscreen_layer(root);
+    populate_selector(
+        &mut siv,
+        "build_type",
+        [
+            ("Debug", "debug"),
+            ("Release", "release"),
+            ("RelWithDebInfo", "relwithdebinfo"),
+            ("MinSizeRel", "minsizerel"),
+        ]
+        .into_iter()
+        .map(|(label, value)| SelectorItem {
+            label: label.to_string(),
+            value: value.to_string(),
+        })
+        .collect(),
+    );
     siv.set_fps(4);
     siv.add_global_callback(Event::WindowResize, |s| {
         let h = s.screen_size().y;
@@ -1964,6 +2642,9 @@ fn main() {
     siv.add_global_callback(Event::Char('g'), on_toolchain_hotkey);
     siv.add_global_callback(Event::Char('b'), on_build_type_hotkey);
     siv.add_global_callback(Event::Char('t'), on_target_hotkey);
+    siv.add_global_callback(Event::CtrlChar('t'), on_configure);
+    siv.add_global_callback(Event::CtrlChar('b'), on_build);
+    siv.add_global_callback(Event::CtrlChar('r'), on_run);
     siv.add_global_callback(Event::Char('c'), on_copy_output);
     siv.add_global_callback(Event::Char('s'), on_settings);
     siv.add_global_callback(Event::Char('q'), |s| s.quit());
@@ -1997,6 +2678,7 @@ fn main() {
         restore_target_from_workspace_history(&mut siv);
         set_status(&mut siv, format!("Found {} build target(s)", n));
     }
+    spawn_startup_executable_target_scan(&mut siv, project_dir);
 
     siv.run();
 

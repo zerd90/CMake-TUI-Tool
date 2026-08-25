@@ -46,6 +46,8 @@ pub struct WorkspaceBuildConfig {
     #[serde(default)]
     pub target: String,
     #[serde(default)]
+    pub run_target: String,
+    #[serde(default)]
     pub last_used_unix_secs: u64,
 }
 
@@ -104,6 +106,7 @@ impl AppConfig {
         workspace_dir: &Path,
         build_type: &str,
         target: &str,
+        run_target: &str,
     ) {
         let key = workspace_key(workspace_dir);
         self.workspace_builds.insert(
@@ -111,6 +114,7 @@ impl AppConfig {
             WorkspaceBuildConfig {
                 build_type: build_type.to_string(),
                 target: target.to_string(),
+                run_target: run_target.to_string(),
                 last_used_unix_secs: unix_now_secs(),
             },
         );
@@ -375,6 +379,22 @@ fn msvc_name(host: &str, target: &str) -> String {
     } else {
         format!("MSVC {h}_{t}")
     }
+}
+
+fn msvc_arch_order(name: &str) -> usize {
+    const ORDER: &[&str] = &[
+        "amd64",
+        "amd64_arm64",
+        "amd64_x86",
+        "x86",
+        "x86_amd64",
+        "x86_arm64",
+    ];
+    let arch = name.strip_prefix("MSVC ").unwrap_or(name);
+    ORDER
+        .iter()
+        .position(|item| *item == arch)
+        .unwrap_or(ORDER.len())
 }
 
 fn version_key(v: &str) -> Vec<u64> {
@@ -701,6 +721,7 @@ pub fn probe_msvc() -> Vec<Toolchain> {
             }
         }
     }
+    found.sort_by_key(|toolchain| msvc_arch_order(&toolchain.name));
     found
 }
 
