@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::process::exit;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -1372,6 +1373,30 @@ fn run_program_command(
         let header = header.to_string();
         let _ = sink.send(Box::new(move |siv| append_output(siv, header)));
     }
+
+    #[cfg(target_os = "macos")]
+    if !program.exists() {
+        let app_bundle = PathBuf::from(format!("{}.app", program.display()));
+        if app_bundle.is_dir() {
+            let mut command = std::process::Command::new("open");
+            command.arg(app_bundle).current_dir(cwd);
+            let sink_for_line = sink.clone();
+            let on_line = Arc::new(move |line: String| {
+                let sink = sink_for_line.clone();
+                let _ = sink.send(Box::new(move |siv| append_output(siv, line)));
+            });
+            return match run_command_with_cancel(command, stop, on_line) {
+                Ok(result) => result,
+                Err(error) => {
+                    let message = format!("Failed to open app bundle: {error}");
+                    let sink = sink.clone();
+                    let _ = sink.send(Box::new(move |siv| set_status(siv, message)));
+                    RunResult::Failed
+                }
+            };
+        }
+    }
+
     let result = if is_windows_gui_program(program) {
         let mut command = std::process::Command::new(program);
         command.current_dir(cwd);
@@ -1478,6 +1503,7 @@ fn clean_cmake_env(cmd: &mut std::process::Command, extra_env: &[(String, String
     cmd.envs(extra_env.iter().cloned());
 }
 
+#[cfg(windows)]
 fn is_msvc_toolchain(toolchain: &Toolchain) -> bool {
     let compiler_path = toolchain.path.replace('/', "\\").to_ascii_lowercase();
     let compiler = Path::new(&toolchain.path)
@@ -1510,8 +1536,10 @@ impl Clone for MsvcEnvironment {
     }
 }
 
+#[cfg(windows)]
 static MSVC_ENVIRONMENTS: OnceLock<Mutex<HashMap<String, MsvcEnvironment>>> = OnceLock::new();
 
+#[cfg(windows)]
 fn msvc_environment_key(toolchain: &Toolchain) -> String {
     format!(
         "{}|{}",
