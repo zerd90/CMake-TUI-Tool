@@ -3,14 +3,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::process::exit;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
-
-#[cfg(unix)]
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cursive::event::{Event, EventResult, EventTrigger, Key, MouseEvent};
 use cursive::theme::{BaseColor, BorderStyle, Color, PaletteColor, Theme};
@@ -1257,19 +1254,103 @@ fn expand_output_tabs(text: &str) -> String {
     expanded
 }
 
+const OUTPUT_BATCH_BYTES: usize = 32 * 1024;
+const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_OUTPUT_LINES: usize = 10_000;
+
+struct OutputBatch {
+    buffer: String,
+    last_flush: Instant,
+}
+
+#[derive(Clone)]
+struct OutputSink {
+    sink: CbSink,
+    batch: Arc<Mutex<OutputBatch>>,
+}
+
+impl OutputSink {
+    fn new(sink: CbSink) -> Self {
+        Self {
+            sink,
+            batch: Arc::new(Mutex::new(OutputBatch {
+                buffer: String::new(),
+                last_flush: Instant::now(),
+            })),
+        }
+    }
+
+    fn push_line(&self, line: impl Into<String>) {
+        let mut text = line.into();
+        text.push('\n');
+        self.push_text(text);
+    }
+
+    fn push_text(&self, text: String) {
+        let batch = {
+            let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
+            batch.buffer.push_str(&text);
+            if batch.buffer.len() < OUTPUT_BATCH_BYTES
+                && batch.last_flush.elapsed() < OUTPUT_FLUSH_INTERVAL
+            {
+                return;
+            }
+            batch.last_flush = Instant::now();
+            std::mem::take(&mut batch.buffer)
+        };
+        self.send(batch);
+    }
+
+    fn flush(&self) {
+        let batch = {
+            let mut batch = self.batch.lock().unwrap_or_else(|e| e.into_inner());
+            if batch.buffer.is_empty() {
+                return;
+            }
+            batch.last_flush = Instant::now();
+            std::mem::take(&mut batch.buffer)
+        };
+        self.send(batch);
+    }
+
+    fn send(&self, text: String) {
+        let sink = self.sink.clone();
+        let _ = sink.send(Box::new(move |siv| append_output_text(siv, text)));
+    }
+}
+
 fn append_output(siv: &mut Cursive, line: impl Into<String>) {
     append_output_text(siv, format!("{}\n", line.into()));
 }
 
 fn append_output_text(siv: &mut Cursive, text: impl Into<String>) {
+    let text = expand_output_tabs(&text.into().replace("\r\n", "\n"));
     siv.call_on_name("output", |v: &mut TextView| {
         let mut content = v.get_content().source().to_string();
-        content.push_str(&expand_output_tabs(&text.into().replace("\r\n", "\n")));
+        content.push_str(&text);
+        cap_output_history(&mut content);
         v.set_content(content);
     });
     siv.call_on_name("output_scroll", |v: &mut OutputScrollNamedView| {
         v.get_mut().get_inner_mut().scroll_to_bottom();
     });
+}
+
+fn cap_output_history(content: &mut String) {
+    let mut seen = 0usize;
+    let mut cut = None;
+    for (index, byte) in content.bytes().enumerate().rev() {
+        if byte == b'\n' {
+            seen += 1;
+            if seen > MAX_OUTPUT_LINES {
+                cut = Some(index + 1);
+                break;
+            }
+        }
+    }
+    if let Some(cut) = cut {
+        content.drain(..cut);
+    }
 }
 
 fn reset_action_buttons(siv: &mut Cursive) {
@@ -1342,15 +1423,16 @@ fn run_cmake_command(
             append_output(siv, header);
         }));
     }
-    let sink_for_line = sink.clone();
+    let output = OutputSink::new(sink.clone());
+    let output_for_line = output.clone();
     let on_line = Arc::new(move |line: String| {
-        let sink = sink_for_line.clone();
-        let _ = sink.send(Box::new(move |siv| {
-            append_output(siv, line);
-        }));
+        output_for_line.push_line(line);
     });
 
-    match run_command_with_cancel(cmd, stop, on_line) {
+    let result = run_command_with_cancel(cmd, stop, on_line);
+    output.flush();
+
+    match result {
         Ok(result) => result,
         Err(e) => {
             let msg = format!("Failed to start cmake: {e}");
@@ -1380,12 +1462,14 @@ fn run_program_command(
         if app_bundle.is_dir() {
             let mut command = std::process::Command::new("open");
             command.arg(app_bundle).current_dir(cwd);
-            let sink_for_line = sink.clone();
+            let output = OutputSink::new(sink.clone());
+            let output_for_line = output.clone();
             let on_line = Arc::new(move |line: String| {
-                let sink = sink_for_line.clone();
-                let _ = sink.send(Box::new(move |siv| append_output(siv, line)));
+                output_for_line.push_line(line);
             });
-            return match run_command_with_cancel(command, stop, on_line) {
+            let result = run_command_with_cancel(command, stop, on_line);
+            output.flush();
+            return match result {
                 Ok(result) => result,
                 Err(error) => {
                     let message = format!("Failed to open app bundle: {error}");
@@ -1400,19 +1484,23 @@ fn run_program_command(
     let result = if is_windows_gui_program(program) {
         let mut command = std::process::Command::new(program);
         command.current_dir(cwd);
-        let sink_for_line = sink.clone();
+        let output = OutputSink::new(sink.clone());
+        let output_for_line = output.clone();
         let on_line = Arc::new(move |line: String| {
-            let sink = sink_for_line.clone();
-            let _ = sink.send(Box::new(move |siv| append_output(siv, line)));
+            output_for_line.push_line(line);
         });
-        run_command_with_cancel(command, stop, on_line)
+        let result = run_command_with_cancel(command, stop, on_line);
+        output.flush();
+        result
     } else {
-        let sink_for_output = sink.clone();
+        let output = OutputSink::new(sink.clone());
+        let output_for_output = output.clone();
         let on_output = Arc::new(move |text: String| {
-            let sink = sink_for_output.clone();
-            let _ = sink.send(Box::new(move |siv| append_output_text(siv, text)));
+            output_for_output.push_text(text);
         });
-        run_pty_command_with_cancel(program, cwd, stop, on_output)
+        let result = run_pty_command_with_cancel(program, cwd, stop, on_output);
+        output.flush();
+        result
     };
     match result {
         Ok(result) => result,
