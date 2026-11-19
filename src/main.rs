@@ -2608,17 +2608,17 @@ fn on_commands(siv: &mut Cursive) {
     let command_theme = command_panel_theme(siv.current_theme(), terminal_bg);
 
     let running = running_kind(siv).is_some();
-    let mut configure = Button::new_raw("[ Configure ]", |s| {
+    let mut configure = Button::new_raw("[ Configure (Ctrl+T) ]", |s| {
         s.pop_layer();
         on_configure(s);
     });
     configure.set_enabled(!running);
-    let mut build = Button::new_raw("[ Build ]", |s| {
+    let mut build = Button::new_raw("[ Build (Ctrl+B) ]", |s| {
         s.pop_layer();
         on_build(s);
     });
     build.set_enabled(!running);
-    let mut run = Button::new_raw("[ Run ]", |s| {
+    let mut run = Button::new_raw("[ Run (Ctrl+R) ]", |s| {
         s.pop_layer();
         on_run(s);
     });
@@ -2723,14 +2723,14 @@ fn main() {
         .with_name("run_target")
         .full_width();
 
-    let row1 = Panel::new(toolchain).title("Toolchain").full_width();
+    let row1 = Panel::new(toolchain).title("Toolchain (g)").full_width();
 
     let row2 = LinearLayout::horizontal()
-        .child(Panel::new(build_type).title("Build Type").full_width())
+        .child(Panel::new(build_type).title("Build Type (b)").full_width())
         .child(DummyView.fixed_width(1))
-        .child(Panel::new(target).title("Build Target").full_width())
+        .child(Panel::new(target).title("Build Target (t)").full_width())
         .child(DummyView.fixed_width(1))
-        .child(Panel::new(run_target).title("Run Target").full_width());
+        .child(Panel::new(run_target).title("Run Target (r)").full_width());
 
     let output = TextView::new("").with_name("output");
     let output_scroll = OnEventView::new(ScrollView::new(output))
@@ -2768,18 +2768,18 @@ fn main() {
         .child(status)
         .child(DummyView.fixed_width(1))
         .child(
-            Button::new_raw("[ Stop ]", on_stop)
+            Button::new_raw("[ Stop (i) ]", on_stop)
                 .disabled()
                 .with_name("btn_stop"),
         )
         .child(DummyView.fixed_width(1))
-        .child(Button::new_raw("[ 󰆏 ]", on_copy_output))
+        .child(Button::new_raw("[ 󰆏 (c) ]", on_copy_output))
         .child(DummyView.fixed_width(1))
-        .child(Button::new_raw("[ 󰒓 ]", on_settings))
+        .child(Button::new_raw("[ 󰒓 (s) ]", on_settings))
         .child(DummyView.fixed_width(1))
-        .child(Button::new_raw("[ 󰆍 ]", on_commands))
+        .child(Button::new_raw("[ 󰆍 (p) ]", on_commands))
         .child(DummyView.fixed_width(1))
-        .child(Button::new_raw("[ 󰈆 ]", |s| s.quit()));
+        .child(Button::new_raw("[ 󰈆 (q) ]", |s| s.quit()));
 
     let status_panel = Panel::new(statusbar).title("Status").full_width();
 
