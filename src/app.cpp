@@ -153,7 +153,87 @@ bool App::enforce_terminal_height() {
     return true;
 }
 
-void App::set_status(std::string msg) { status = std::move(msg); }
+namespace {
+
+std::string title_state_from_status(std::string_view msg) {
+    if (msg.empty()) {
+        return {};
+    }
+    if (msg.starts_with("Configuring") || msg.starts_with("Delete and configure")) {
+        return "Configuring";
+    }
+    if (msg.starts_with("Configure succeeded")) {
+        return "Configure Success";
+    }
+    if (msg.starts_with("Configure failed") || msg.starts_with("Configure skipped") ||
+        msg.starts_with("Auto configure failed")) {
+        return "Configure Failed";
+    }
+    if (msg.starts_with("Configure stopped")) {
+        return "Configure Stopped";
+    }
+    if (msg.starts_with("Stopping configure")) {
+        return "Stopping Configure";
+    }
+    if (msg.starts_with("Building") || msg.starts_with("Cleaning and building") ||
+        msg.starts_with("Clean succeeded") || msg.starts_with("Auto configure succeeded")) {
+        return "Building";
+    }
+    if (msg.starts_with("Build succeeded")) {
+        return "Build Success";
+    }
+    if (msg.starts_with("Build failed") || msg.starts_with("Build skipped") || msg.starts_with("Clean failed")) {
+        return "Build Failed";
+    }
+    if (msg.starts_with("Build stopped")) {
+        return "Build Stopped";
+    }
+    if (msg.starts_with("Stopping build")) {
+        return "Stopping Build";
+    }
+    if (msg.starts_with("Running program")) {
+        return "Running";
+    }
+    if (msg.starts_with("Run succeeded")) {
+        return "Run Success";
+    }
+    if (msg.starts_with("Run failed") || msg.starts_with("Run skipped") || msg.starts_with("Failed to start program") ||
+        msg.starts_with("Failed to open app bundle")) {
+        return "Run Failed";
+    }
+    if (msg.starts_with("Run stopped")) {
+        return "Run Stopped";
+    }
+    if (msg.starts_with("Stopping run") || msg.starts_with("Stopping ")) {
+        return "Stopping";
+    }
+    if (msg.starts_with("Scanning toolchains")) {
+        return "Scanning";
+    }
+    return {};
+}
+
+}  // namespace
+
+void App::refresh_terminal_title() {
+    if (title_state.empty()) {
+        set_terminal_title("CMake：" + project_name);
+    } else {
+        set_terminal_title("CMake：" + project_name + " · " + title_state);
+    }
+}
+
+void App::set_status(std::string msg) {
+    if (const std::string state = title_state_from_status(msg); !state.empty()) {
+        title_state = state;
+        refresh_terminal_title();
+    } else if (msg.starts_with("Ready") || msg.starts_with("Found ") || msg.starts_with("Loaded ") ||
+               msg.starts_with("No build targets") || msg.starts_with("Toolchain scan done")) {
+        title_state.clear();
+        refresh_terminal_title();
+    }
+    status = std::move(msg);
+}
 
 void App::append_output_line(std::string line) {
     line.push_back('\n');
@@ -399,7 +479,9 @@ void App::populate_run_targets(std::vector<RunTarget> targets) {
 }
 
 void App::refresh_project_name() {
-    project_line = "Project: " + resolve_project_name(workspace_dir());
+    project_name = resolve_project_name(workspace_dir());
+    project_line = "Project: " + project_name;
+    refresh_terminal_title();
 }
 
 void App::restore_build_type_from_workspace() {

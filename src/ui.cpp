@@ -1,6 +1,7 @@
 #include "app.hpp"
 
 #include "config.hpp"
+#include "process.hpp"
 #include "util.hpp"
 
 #include <ftxui/component/component.hpp>
@@ -594,7 +595,10 @@ Component BuildRoot(App& app) {
     return Renderer(modal, [&, modal] {
         if (!app.background_started_ && app.screen != nullptr) {
             app.background_started_ = true;
-            app.screen->Post([&] { app.start_background(); });
+            app.screen->Post([&] {
+                app.refresh_project_name();
+                app.start_background();
+            });
         }
         const int height = terminal_rows();
         if (height > 0 && height < kMinTerminalHeight && app.exit_notice.empty() && app.screen != nullptr) {
@@ -623,6 +627,7 @@ int run_tui() {
     app.alive = false;
     app.join_workers();
     app.screen = nullptr;
+    set_terminal_title("");
     if (!app.exit_notice.empty()) {
         std::cout << app.exit_notice << '\n';
     }

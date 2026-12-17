@@ -1,10 +1,13 @@
 #include "process.hpp"
 
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <thread>
 #include <utility>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -562,6 +565,35 @@ bool exited_ok(int status) { return WIFEXITED(status) && WEXITSTATUS(status) == 
 #endif
 
 }  // namespace
+
+namespace {
+
+std::mutex& title_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::string sanitize_terminal_title(std::string_view title) {
+    std::string out;
+    out.reserve(title.size());
+    for (unsigned char ch : title) {
+        if (ch == 0x07 || ch == 0x1b || ch == '\n' || ch == '\r') {
+            continue;
+        }
+        out.push_back(static_cast<char>(ch));
+    }
+    return out;
+}
+
+}  // namespace
+
+void set_terminal_title(std::string_view title) {
+    const std::string safe = sanitize_terminal_title(title);
+    const std::string seq = "\x1b]0;" + safe + "\x07";
+    std::lock_guard<std::mutex> lock(title_mu());
+    std::fwrite(seq.data(), 1, seq.size(), stdout);
+    std::fflush(stdout);
+}
 
 void strip_terminal_controls(const std::uint8_t* input, std::size_t len, TerminalControl& state, std::string& output) {
     for (std::size_t i = 0; i < len; ++i) {

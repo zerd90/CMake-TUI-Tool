@@ -46,6 +46,8 @@ struct App {
     std::vector<Toolchain> toolchains;
 
     std::string project_line = "Project: ...";
+    std::string project_name = "workspace";
+    std::string title_state;
     std::string status = "Ready | Waiting for action";
     std::string output;
     bool output_follow = true;
@@ -80,6 +82,7 @@ struct App {
     bool enforce_terminal_height();
 
     void set_status(std::string msg);
+    void refresh_terminal_title();
     void append_output_line(std::string line);
     void append_output_text(std::string text);
     void clear_output();

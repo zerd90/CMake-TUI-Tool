@@ -39,6 +39,7 @@ struct CommandOutcome {
     std::string error;
 };
 
+void set_terminal_title(std::string_view title);
 void strip_terminal_controls(const std::uint8_t* input, std::size_t len, TerminalControl& state,
                              std::string& output);
 std::string decode_command_output(const std::uint8_t* data, std::size_t len);
