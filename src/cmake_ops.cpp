@@ -55,6 +55,69 @@ const char* kVsEnvVars[] = {"CMAKE_GENERATOR",
                             "CL",
                             "_LINK_"};
 
+std::string slash_normalized(std::string path) {
+    for (char& c : path) {
+        if (c == '\\') {
+            c = '/';
+        }
+    }
+    while (path.size() > 1 && path.back() == '/') {
+        path.pop_back();
+    }
+    return path;
+}
+
+std::optional<std::filesystem::path> visual_studio_root_from_compiler(std::string_view compiler) {
+    if (compiler.empty()) {
+        return std::nullopt;
+    }
+    std::filesystem::path dir = std::filesystem::path(std::string(compiler)).parent_path();
+    while (!dir.empty()) {
+        const auto candidate = dir / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat";
+        if (is_file(candidate)) {
+            return dir;
+        }
+        const auto parent = dir.parent_path();
+        if (parent == dir) {
+            break;
+        }
+        dir = parent;
+    }
+    return std::nullopt;
+}
+
+std::string msvc_target_token(std::string_view arch) {
+    const std::string lower = to_lower_copy(arch);
+    if (lower == "win32" || lower == "x86") {
+        return "x86";
+    }
+    if (lower == "arm64") {
+        return "arm64";
+    }
+    if (lower == "arm") {
+        return "arm";
+    }
+    return "x64";
+}
+
+std::string msvc_host_token(const Toolchain& toolchain) {
+    const std::filesystem::path compiler(toolchain.path);
+    const std::string host_dir = to_lower_copy(compiler.parent_path().parent_path().filename().string());
+    if (starts_with(host_dir, "host") && host_dir.size() > 4) {
+        const std::string host = host_dir.substr(4);
+        if (host == "x86" || host == "x64" || host == "amd64" || host == "arm64") {
+            return host == "amd64" ? "x64" : host;
+        }
+    }
+    if (toolchain.toolset && contains(to_lower_copy(*toolchain.toolset), "host=x86")) {
+        return "x86";
+    }
+    if (toolchain.toolset && contains(to_lower_copy(*toolchain.toolset), "host=arm64")) {
+        return "arm64";
+    }
+    return "x64";
+}
+
 bool is_builtin_help(std::string_view name) {
     for (const char* item : kBuiltinHelp) {
         if (name == item) {
@@ -341,21 +404,13 @@ bool is_msvc_toolchain(const Toolchain& toolchain) {
     }());
     const auto stem = compiler_stem(toolchain.path).value_or("");
     return toolchain.id == "msvc" || stem == "cl" || stem == "clang-cl" || contains(compiler_path, "\\vc\\tools\\llvm\\") ||
-           (stem == "clang" && toolchain.generator && starts_with(*toolchain.generator, "Visual Studio"));
+           (stem == "clang" && toolchain.generator && starts_with(*toolchain.generator, "Visual Studio")) ||
+           (toolchain.generator && starts_with(*toolchain.generator, "Visual Studio"));
 }
 
 std::optional<std::filesystem::path> vcvarsall_from_compiler(std::string_view compiler) {
-    std::filesystem::path dir = std::filesystem::path(std::string(compiler)).parent_path();
-    while (!dir.empty()) {
-        const auto candidate = dir / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat";
-        if (is_file(candidate)) {
-            return candidate;
-        }
-        const auto parent = dir.parent_path();
-        if (parent == dir) {
-            break;
-        }
-        dir = parent;
+    if (const auto root = visual_studio_root_from_compiler(compiler)) {
+        return *root / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat";
     }
     return std::nullopt;
 }
@@ -399,12 +454,7 @@ EnvSetup msvc_environment_uncached(const Toolchain& toolchain) {
         setup.error = "Could not find Visual Studio vcvarsall.bat";
         return setup;
     }
-    const char* target_arch = "x64";
-    if (toolchain.arch && *toolchain.arch == "x86") {
-        target_arch = "x86";
-    } else if (toolchain.arch && *toolchain.arch == "arm64") {
-        target_arch = "arm64";
-    }
+    const std::string target_arch = msvc_vcvars_arch(toolchain);
     const std::string display = "call \"" + vcvarsall->string() + "\" " + target_arch;
     CommandSpec spec;
     spec.program = "cmd.exe";
@@ -416,7 +466,7 @@ EnvSetup msvc_environment_uncached(const Toolchain& toolchain) {
         return setup;
     }
     if (!out.success) {
-        setup.error = "vcvarsall.bat failed for " + std::string(target_arch) + ": " + trim_copy(out.stderr_text);
+        setup.error = "vcvarsall.bat failed for " + target_arch + ": " + trim_copy(out.stderr_text);
         return setup;
     }
     for (const std::string& line : split(out.stdout_text, '\n')) {
@@ -458,7 +508,7 @@ std::mutex g_msvc_mu;
 std::unordered_map<std::string, MsvcEnvironment> g_msvc_cache;
 
 std::string msvc_key(const Toolchain& toolchain) {
-    return to_lower_copy(toolchain.path) + "|" + to_lower_copy(toolchain.arch.value_or(""));
+    return to_lower_copy(toolchain.path) + "|" + to_lower_copy(msvc_vcvars_arch(toolchain));
 }
 #endif
 
@@ -494,6 +544,25 @@ bool is_multi_config(const Toolchain& toolchain) {
     return toolchain.generator && starts_with(*toolchain.generator, "Visual Studio");
 }
 
+std::string msvc_vcvars_arch(const Toolchain& toolchain) {
+    std::string target = "x64";
+    const std::filesystem::path compiler(toolchain.path);
+    const std::string path_target = to_lower_copy(compiler.parent_path().filename().string());
+    if (path_target == "x86" || path_target == "x64" || path_target == "amd64" || path_target == "arm64" ||
+        path_target == "arm") {
+        target = msvc_target_token(path_target);
+    } else if (toolchain.arch) {
+        target = msvc_target_token(*toolchain.arch);
+    }
+    const std::string host = msvc_host_token(toolchain);
+    if (host == target || (host == "x64" && target == "x64")) {
+        return target == "x64" ? "x64" : target;
+    }
+    const std::string host_token = host == "x64" ? "amd64" : host;
+    const std::string target_token = target == "x64" ? "amd64" : target;
+    return host_token + "_" + target_token;
+}
+
 std::vector<std::string> configure_compiler_args(const Toolchain& toolchain) {
     std::vector<std::string> args;
     const bool vs = toolchain.generator && starts_with(*toolchain.generator, "Visual Studio");
@@ -509,6 +578,9 @@ std::vector<std::string> configure_compiler_args(const Toolchain& toolchain) {
         if (toolchain.toolset) {
             args.push_back("-T");
             args.push_back(*toolchain.toolset);
+        }
+        if (const auto root = visual_studio_root_from_compiler(toolchain.path)) {
+            args.push_back("-DCMAKE_GENERATOR_INSTANCE=" + root->string());
         }
         return args;
     }
@@ -647,6 +719,16 @@ std::optional<std::string> stale_cache_conflict(const std::filesystem::path& bui
             return "toolset: " + toolset->second + " -> " + *toolchain.toolset;
         }
     }
+    if (toolchain.generator && starts_with(*toolchain.generator, "Visual Studio")) {
+        if (const auto root = visual_studio_root_from_compiler(toolchain.path)) {
+            const auto instance = cache.find("CMAKE_GENERATOR_INSTANCE");
+            if (instance != cache.end() && !instance->second.empty() &&
+                to_lower_copy(slash_normalized(instance->second)) !=
+                    to_lower_copy(slash_normalized(root->string()))) {
+                return "instance: " + instance->second + " -> " + root->string();
+            }
+        }
+    }
     return std::nullopt;
 }
 
@@ -764,6 +846,14 @@ EnvSetup msvc_environment_from_cache(const std::map<std::string, std::string>& c
     }
     if (const auto it = cache.find("CMAKE_GENERATOR_PLATFORM"); it != cache.end()) {
         toolchain.arch = it->second;
+    }
+    if (const auto it = cache.find("CMAKE_GENERATOR_TOOLSET"); it != cache.end() && !it->second.empty()) {
+        toolchain.toolset = it->second;
+    }
+    if (toolchain.path.empty()) {
+        if (const auto it = cache.find("CMAKE_GENERATOR_INSTANCE"); it != cache.end() && !it->second.empty()) {
+            toolchain.path = (std::filesystem::path(it->second) / "VC" / "Tools" / "MSVC").string();
+        }
     }
     return msvc_environment(toolchain);
 }

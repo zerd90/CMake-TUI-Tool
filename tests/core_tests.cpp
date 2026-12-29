@@ -57,6 +57,43 @@ int main() {
     CHECK(vs_args[4] == "-T");
     CHECK(vs_args[5] == "host=x86");
     CHECK(ctt::is_multi_config(vs));
+    CHECK(ctt::msvc_vcvars_arch(vs) == "x86_amd64");
+
+    ctt::Toolchain win32;
+    win32.arch = "Win32";
+    win32.path = "C:/VS/VC/Tools/MSVC/14.44/bin/Hostx64/x86/cl.exe";
+    CHECK(ctt::msvc_vcvars_arch(win32) == "amd64_x86");
+
+    ctt::Toolchain arm64;
+    arm64.arch = "ARM64";
+    arm64.path = "C:/VS/VC/Tools/MSVC/14.44/bin/Hostx64/arm64/cl.exe";
+    CHECK(ctt::msvc_vcvars_arch(arm64) == "amd64_arm64");
+
+    ctt::Toolchain native;
+    native.arch = "x64";
+    native.path = "C:/VS/VC/Tools/MSVC/14.44/bin/Hostx64/x64/cl.exe";
+    CHECK(ctt::msvc_vcvars_arch(native) == "x64");
+
+    ctt::Toolchain cache_win32;
+    cache_win32.arch = "Win32";
+    cache_win32.path = "cl.exe";
+    CHECK(ctt::msvc_vcvars_arch(cache_win32) == "amd64_x86");
+
+    const auto vs_root = std::filesystem::temp_directory_path() / "ctt-vs-root";
+    const auto cl_path = vs_root / "VC" / "Tools" / "MSVC" / "14.44" / "bin" / "Hostx64" / "x64" / "cl.exe";
+    std::filesystem::create_directories(cl_path.parent_path());
+    std::filesystem::create_directories(vs_root / "VC" / "Auxiliary" / "Build");
+    {
+        std::ofstream bat(vs_root / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat");
+        bat << "@echo off\n";
+    }
+    ctt::Toolchain inst = native;
+    inst.generator = "Visual Studio 17 2022";
+    inst.path = cl_path.string();
+    const auto inst_args = ctt::configure_compiler_args(inst);
+    CHECK(inst_args.size() == 5);
+    CHECK(inst_args[4] == "-DCMAKE_GENERATOR_INSTANCE=" + vs_root.string());
+    std::filesystem::remove_all(vs_root);
 
     auto ordered = ctt::prioritize_targets({"app", "install", "lib", "all"});
     CHECK(ordered.size() == 4);

@@ -14,6 +14,7 @@ namespace ctt {
 
 std::map<std::string, std::string> parse_cmake_cache(const std::filesystem::path& path);
 bool is_multi_config(const Toolchain& toolchain);
+std::string msvc_vcvars_arch(const Toolchain& toolchain);
 std::vector<std::string> configure_compiler_args(const Toolchain& toolchain);
 std::vector<std::string> prioritize_targets(std::vector<std::string> targets);
 std::vector<std::string> parse_cmake_target_help(std::string_view output);

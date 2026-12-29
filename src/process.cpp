@@ -678,8 +678,10 @@ CapturedOutput capture_command(const CommandSpec& spec) {
     err_thread.join();
     captured.code = static_cast<int>(code);
     captured.success = code == 0;
-    captured.stdout_text = lossy_utf8(reinterpret_cast<const std::uint8_t*>(stdout_bytes.data()), stdout_bytes.size());
-    captured.stderr_text = lossy_utf8(reinterpret_cast<const std::uint8_t*>(stderr_bytes.data()), stderr_bytes.size());
+    captured.stdout_text =
+        decode_command_output(reinterpret_cast<const std::uint8_t*>(stdout_bytes.data()), stdout_bytes.size());
+    captured.stderr_text =
+        decode_command_output(reinterpret_cast<const std::uint8_t*>(stderr_bytes.data()), stderr_bytes.size());
 #else
     auto child = spawn_unix(spec, &captured.error);
     if (!child) {
