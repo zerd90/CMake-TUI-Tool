@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <string_view>
@@ -431,7 +432,12 @@ std::optional<UnixChild> spawn_unix(const CommandSpec& spec, std::string* error)
     posix_spawn_file_actions_addclose(&actions, err_pipe[1]);
     posix_spawn_file_actions_addclose(&actions, devnull);
     if (!spec.cwd.empty()) {
+#if defined(__APPLE__) && defined(__MAC_26_0) && __MAC_OS_X_VERSION_MIN_REQUIRED >= __MAC_26_0
         posix_spawn_file_actions_addchdir(&actions, spec.cwd.c_str());
+#else
+        // glibc before 2.41, musl and older macOS only provide the _np spelling.
+        posix_spawn_file_actions_addchdir_np(&actions, spec.cwd.c_str());
+#endif
     }
     posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
     posix_spawnattr_setpgroup(&attr, 0);
@@ -943,8 +949,8 @@ CommandOutcome run_pty_command_with_cancel(const std::filesystem::path& program,
         }
         ::close(master);
         ::setpgid(0, 0);
-        if (!cwd.empty()) {
-            ::chdir(cwd.c_str());
+        if (!cwd.empty() && ::chdir(cwd.c_str()) != 0) {
+            _exit(127);
         }
         const std::string program_text = program.string();
         char* argv[] = {const_cast<char*>(program_text.c_str()), nullptr};
